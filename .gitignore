@@ -1,0 +1,14 @@
+# Node.js dependencies
+# Ignores *all* node_modules folders in any subdirectory
+node_modules/
+
+# Environment variables
+# Ignores *all* .env files
+.env
+
+# User-uploaded files (from your 'uploads' folder)
+Backend/uploads/
+
+# Common OS and editor files
+.DS_Store
+.vscode/
