@@ -1,14 +1,22 @@
-# Node.js dependencies
+# --- Node.js ---
 # Ignores *all* node_modules folders in any subdirectory
 node_modules/
 
-# Environment variables
+# --- Python ---
+# Ignores the virtual environment folder
+env/
+venv/
+# Ignores compiled python files
+__pycache__/
+*.pyc
+
+# --- Security ---
 # Ignores *all* .env files
 .env
 
-# User-uploaded files (from your 'uploads' folder)
+# --- Project Specific ---
 Backend/uploads/
 
-# Common OS and editor files
+# --- OS and Editor ---
 .DS_Store
 .vscode/

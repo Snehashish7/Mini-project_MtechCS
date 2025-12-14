@@ -1,146 +1,247 @@
+# backend_server.py - FIXED VERSION
+
+"""
+PhD Thesis Review Management System - Backend
+Installation:
+pip install flask flask-cors flask-sqlalchemy werkzeug agno python-dotenv PyPDF2 python-docx apscheduler flask-jwt-extended
+
+Setup .env file with:
+GEMINI_API_KEY_0=your_key
+GEMINI_API_KEY_1=your_key
+SECRET_KEY=your_secret_key_change_this
+MAIL_SERVER=smtp.gmail.com
+MAIL_PORT=587
+MAIL_USERNAME=your_email@gmail.com
+MAIL_PASSWORD=your_app_password
+MAIL_USE_TLS=True
+"""
+
 import os
 import re
+from datetime import datetime, timedelta
 from textwrap import dedent
 from flask import Flask, request, jsonify
 from flask_cors import CORS
+from flask_sqlalchemy import SQLAlchemy
+from flask_jwt_extended import JWTManager, create_access_token, jwt_required, get_jwt_identity
+from werkzeug.security import generate_password_hash, check_password_hash
 from werkzeug.utils import secure_filename
-from agno.agent import Agent
-from agno.models.google import Gemini
-from agno.tools.duckduckgo import DuckDuckGoTools
+from apscheduler.schedulers.background import BackgroundScheduler
 from dotenv import load_dotenv
 import PyPDF2
 import docx
 
-# Flask app setup
-app = Flask(__name__)
-CORS(app)
+# Load environment first
 load_dotenv()
 
-UPLOAD_FOLDER = 'uploads'
-ALLOWED_EXTENSIONS = {'pdf', 'txt', 'docx'}
-MAX_FILE_SIZE = 10 * 1024 * 1024  # 10MB
+# Initialize Flask app
+app = Flask(__name__)
+CORS(app, supports_credentials=True, origins=["http://localhost:3000"], 
+     allow_headers=["Content-Type", "Authorization"],
+     methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"])
 
-os.makedirs(UPLOAD_FOLDER, exist_ok=True)
-app.config['UPLOAD_FOLDER'] = UPLOAD_FOLDER
-app.config['MAX_CONTENT_LENGTH'] = MAX_FILE_SIZE
+# Configuration
+SECRET_KEY = os.getenv('SECRET_KEY', 'dev-secret-key-change-in-production-12345')
+app.config['SECRET_KEY'] = SECRET_KEY
+app.config['SQLALCHEMY_DATABASE_URI'] = 'sqlite:///phd_review.db'
+app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
+app.config['JWT_SECRET_KEY'] = SECRET_KEY  # Use same key for simplicity
+app.config['JWT_ACCESS_TOKEN_EXPIRES'] = timedelta(hours=24)
+app.config['UPLOAD_FOLDER'] = 'uploads'
+app.config['MAX_CONTENT_LENGTH'] = 10 * 1024 * 1024  # 10MB
 
-# API Keys - Replace with your actual keys
+os.makedirs(app.config['UPLOAD_FOLDER'], exist_ok=True)
+
+# Initialize extensions
+db = SQLAlchemy(app)
+jwt = JWTManager(app)
+
+# JWT error handlers
+@jwt.invalid_token_loader
+def invalid_token_callback(error):
+    print(f"❌ Invalid token: {error}")
+    return jsonify({'error': 'Invalid token', 'message': str(error)}), 401
+
+@jwt.unauthorized_loader
+def unauthorized_callback(error):
+    print(f"❌ Unauthorized: {error}")
+    return jsonify({'error': 'Missing authorization header', 'message': str(error)}), 401
+
+@jwt.expired_token_loader
+def expired_token_callback(jwt_header, jwt_data):
+    print(f"❌ Expired token")
+    return jsonify({'error': 'Token has expired'}), 401
+
+# API Keys
 GEMINI_API_KEY_0 = os.getenv('GEMINI_API_KEY_0')
 GEMINI_API_KEY_1 = os.getenv('GEMINI_API_KEY_1')
 
-# --- Agent 0: Document Analyzer ---
-document_analyzer_agent = Agent(
-    name="Research Paper Analyzer",
-    model=Gemini(id="gemini-2.0-flash-exp", api_key=GEMINI_API_KEY_0),
-    instructions=dedent("""\
-        You are an expert at analyzing research papers and identifying their primary field of study.
+# Import AI agents after app is configured
+try:
+    from agno.agent import Agent
+    from agno.models.google import Gemini
+    from agno.tools.duckduckgo import DuckDuckGoTools
+    AGENTS_AVAILABLE = True
+except ImportError:
+    print("⚠️  Warning: agno library not installed. AI features will be disabled.")
+    AGENTS_AVAILABLE = False
 
-        Given the text content of a research paper, you will:
-        1. Analyze the abstract, introduction, and key terminology
-        2. Identify the primary research field/area (e.g., "Transformers in AI", "CRISPR Gene Editing", "Quantum Computing")
-        3. Be specific but concise in naming the field
+# ==================== DATABASE MODELS ====================
 
-        VERY IMPORTANT: Respond with ONLY the field name. Do not add any extra text, explanation, or formatting.
+class User(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    email = db.Column(db.String(120), unique=True, nullable=False)
+    password_hash = db.Column(db.String(200), nullable=False)
+    name = db.Column(db.String(100), nullable=False)
+    role = db.Column(db.String(20), nullable=False)  # 'student', 'committee', 'reviewer'
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    
+    papers = db.relationship('Paper', backref='student', lazy=True, foreign_keys='Paper.student_id')
+    
+    def set_password(self, password):
+        self.password_hash = generate_password_hash(password)
+    
+    def check_password(self, password):
+        return check_password_hash(self.password_hash, password)
+    
+    def to_dict(self):
+        return {
+            'id': self.id,
+            'email': self.email,
+            'name': self.name,
+            'role': self.role
+        }
 
-        Example Response:
-        Transformers in Natural Language Processing
-    """),
-    markdown=False,
-)
+class Paper(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    student_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=False)
+    title = db.Column(db.String(200), nullable=False)
+    pdf_path = db.Column(db.String(300), nullable=False)
+    research_field = db.Column(db.String(200))
+    status = db.Column(db.String(50), default='Submitted')  # Submitted, Under Review, Reviews Complete
+    uploaded_at = db.Column(db.DateTime, default=datetime.utcnow)
+    
+    review_requests = db.relationship('ReviewRequest', backref='paper', lazy=True, cascade='all, delete-orphan')
 
-# --- Agent 1: Scientist Name Finder ---
-scientist_finder_agent = Agent(
-    name="Scientist Name Finder",
-    model=Gemini(id="gemini-2.0-flash-exp", api_key=GEMINI_API_KEY_0),
-    tools=[DuckDuckGoTools()],
-    instructions=dedent("""\
-        You find the names of top scientists in a given research field.
+class Expert(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    name = db.Column(db.String(100), nullable=False)
+    email = db.Column(db.String(120), nullable=False)
+    field = db.Column(db.String(200))
+    contact_info = db.Column(db.String(300))
+    paper_id = db.Column(db.Integer, db.ForeignKey('paper.id'), nullable=False)
+    is_manual = db.Column(db.Boolean, default=False)
+    added_at = db.Column(db.DateTime, default=datetime.utcnow)
 
-        IMPORTANT: Do not list the authors of the paper as the top scientist.
-                        
-        For any research field provided, search and identify the 3 most influential scientists/researchers.
-        Focus on:
-        - Foundational contributors
-        - Highly cited researchers
-        - Award winners in the field
+class ReviewRequest(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    paper_id = db.Column(db.Integer, db.ForeignKey('paper.id'), nullable=False)
+    expert_name = db.Column(db.String(100), nullable=False)
+    expert_email = db.Column(db.String(120), nullable=False)
+    status = db.Column(db.String(50), default='Pending')
+    email_sent_count = db.Column(db.Integer, default=0)
+    last_email_sent = db.Column(db.DateTime)
+    response_received_at = db.Column(db.DateTime)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    
+    response = db.relationship('ReviewResponse', backref='review_request', uselist=False, cascade='all, delete-orphan')
 
-        Output ONLY a simple numbered list with just the names:
-        1. Full Name One
-        2. Full Name Two
-        3. Full Name Three
+class ReviewResponse(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    review_request_id = db.Column(db.Integer, db.ForeignKey('review_request.id'), nullable=False)
+    accepted = db.Column(db.Boolean, nullable=False)
+    comments = db.Column(db.Text)
+    reviewer_name = db.Column(db.String(100))
+    submitted_at = db.Column(db.DateTime, default=datetime.utcnow)
 
-        Do NOT add any other text, explanations, or details.
-    """),
-    markdown=False,
-)
+# ==================== AI AGENTS ====================
 
-# --- Agent 2: Contact Finder ---
-contact_finder_agent = Agent(
-    name="Contact Information Finder",
-    model=Gemini(id='gemini-2.0-flash', api_key=GEMINI_API_KEY_1),
-    tools=[DuckDuckGoTools()],
-    instructions=dedent("""\
-        You search for professional contact information for scientists.
+if AGENTS_AVAILABLE and GEMINI_API_KEY_0:
+    document_analyzer_agent = Agent(
+        name="Research Paper Analyzer",
+        model=Gemini(id="gemini-2.0-flash-exp", api_key=GEMINI_API_KEY_0),
+        instructions=dedent("""\
+            You are an expert at analyzing research papers and identifying their primary field of study.
+            Given the text content of a research paper, you will:
+            1. Analyze the abstract, introduction, and key terminology
+            2. Identify the primary research field/area
+            3. Be specific but concise in naming the field
+            
+            Respond with ONLY the field name. Do not add any extra text.
+            Example: Transformers in Natural Language Processing
+        """),
+        markdown=False,
+    )
 
-        For each scientist name you receive, search for:
-        1. University email addresses (.edu domains)
-        2. Research lab/institute emails
-        3. Official homepage URLs with contact info
+    scientist_finder_agent = Agent(
+        name="Scientist Finder",
+        model=Gemini(id="gemini-2.0-flash-exp", api_key=GEMINI_API_KEY_0),
+        tools=[DuckDuckGoTools()],
+        instructions=dedent("""\
+            Find the names of top 10 scientists in a given research field.
+            IMPORTANT: Do not list the authors of the paper as top scientists.
+            
+            For any research field provided, search and identify the 10 most influential scientists/researchers.
+            Focus on: foundational contributors, highly cited researchers, award winners.
+            
+            Output ONLY a numbered list with just the names:
+            1. Full Name One
+            2. Full Name Two
+            ...
+            10. Full Name Ten
+            
+            Do NOT add any other text or explanations.
+        """),
+        markdown=False,
+    )
+else:
+    document_analyzer_agent = None
+    scientist_finder_agent = None
 
-        Search strategies:
-        - "[Name] university email"
-        - "[Name] faculty profile"
-        - "[Name] contact"
-        - "[Name] research group"
+if AGENTS_AVAILABLE and GEMINI_API_KEY_1:
+    contact_finder_agent = Agent(
+        name="Contact Finder",
+        model=Gemini(id='gemini-2.0-flash-exp', api_key=GEMINI_API_KEY_1),
+        tools=[DuckDuckGoTools()],
+        instructions=dedent("""\
+            Search for professional contact information for scientists.
+            For each scientist, find: university email, research lab email, or official homepage URL.
+            
+            For EACH scientist, respond in this EXACT format:
+            NAME: [Scientist Name]
+            CONTACT: [email@university.edu OR homepage URL OR "Not found"]
+            ---
+            
+            IMPORTANT: If email not found, find homepage link. If nothing found, write "Not found".
+            CRITICAL: Do NOT make up emails!
+        """),
+        markdown=False,
+    )
+else:
+    contact_finder_agent = None
 
-        For EACH scientist, respond in this EXACT format:
-        NAME: [Scientist Name]
-        CONTACT: [email@university.edu OR homepage URL OR "Not found"]
-        ---
-                        
-        IMPORTANT: If you cannot find email address of the scientist find the homepage link surely.
+# ==================== HELPER FUNCTIONS ====================
 
-        CRITICAL: If you cannot find contact info, write "Not found" - do NOT make up emails!
-    """),
-    markdown=False,
-)
-
-# --- File Processing Functions ---
 def allowed_file(filename):
-    return '.' in filename and filename.rsplit('.', 1)[1].lower() in ALLOWED_EXTENSIONS
+    return '.' in filename and filename.rsplit('.', 1)[1].lower() in {'pdf', 'txt', 'docx'}
 
 def extract_text_from_pdf(file_path):
-    """Extract text from PDF file"""
     text = ""
-    try:
-        with open(file_path, 'rb') as file:
-            pdf_reader = PyPDF2.PdfReader(file)
-            for page in pdf_reader.pages:
-                text += page.extract_text()
-    except Exception as e:
-        raise Exception(f"Error reading PDF: {str(e)}")
+    with open(file_path, 'rb') as file:
+        pdf_reader = PyPDF2.PdfReader(file)
+        for page in pdf_reader.pages:
+            text += page.extract_text()
     return text
 
 def extract_text_from_docx(file_path):
-    """Extract text from DOCX file"""
-    try:
-        doc = docx.Document(file_path)
-        text = "\n".join([paragraph.text for paragraph in doc.paragraphs])
-    except Exception as e:
-        raise Exception(f"Error reading DOCX: {str(e)}")
-    return text
+    doc = docx.Document(file_path)
+    return "\n".join([paragraph.text for paragraph in doc.paragraphs])
 
 def extract_text_from_txt(file_path):
-    """Extract text from TXT file"""
-    try:
-        with open(file_path, 'r', encoding='utf-8') as file:
-            text = file.read()
-    except Exception as e:
-        raise Exception(f"Error reading TXT: {str(e)}")
-    return text
+    with open(file_path, 'r', encoding='utf-8') as file:
+        return file.read()
 
 def extract_text(file_path):
-    """Extract text based on file extension"""
     extension = file_path.rsplit('.', 1)[1].lower()
     if extension == 'pdf':
         return extract_text_from_pdf(file_path)
@@ -148,30 +249,22 @@ def extract_text(file_path):
         return extract_text_from_docx(file_path)
     elif extension == 'txt':
         return extract_text_from_txt(file_path)
-    else:
-        raise Exception("Unsupported file type")
+    raise Exception("Unsupported file type")
 
-def extract_scientist_names(response_text):
-    """Extract scientist names from numbered list"""
+def extract_scientist_names(response_text, count=10):
     names = []
-    # Pattern: 1. Name, 2. Name, etc.
     pattern = r'^\s*\d+[\.\)]\s*(.+)$'
     matches = re.findall(pattern, response_text, re.MULTILINE)
     
     for match in matches:
-        name = match.strip()
-        # Remove any extra formatting
-        name = re.sub(r'[\*\#\-\"]', '', name).strip()
-        if name and len(name) > 2:  # Valid name
+        name = re.sub(r'[\*\#\-\"]', '', match.strip()).strip()
+        if name and len(name) > 2:
             names.append(name)
     
-    return names[:3]  # Return top 3
+    return names[:count]
 
 def parse_contact_info(response_text, scientist_names):
-    """Parse contact information from agent response"""
     contacts = {}
-    
-    # Split by --- separator
     sections = response_text.split('---')
     
     for section in sections:
@@ -183,160 +276,462 @@ def parse_contact_info(response_text, scientist_names):
             contact = contact_match.group(1).strip()
             contacts[name] = contact
     
-    # If parsing failed, return "Not found" for all
     if not contacts:
         for name in scientist_names:
             contacts[name] = "Not found"
     
     return contacts
 
-def generate_message(scientist_name, field, has_contact):
-    """Generate a personalized message"""
-    if has_contact:
-        return f"Dear {scientist_name.split()[-1] if ' ' in scientist_name else scientist_name}, congratulations on your pioneering contributions to {field}. Your research has significantly advanced our understanding and opened new avenues for innovation in this field."
-    else:
-        return f"Congratulations on your groundbreaking work in {field}. Your contributions have been instrumental in shaping this research area."
+# ==================== AUTH ROUTES ====================
 
-# --- API Endpoints ---
-@app.route('/api/analyze-paper', methods=['POST'])
-def analyze_paper():
+@app.route('/api/auth/register', methods=['POST'])
+def register():
     try:
-        # Check if file is present
-        if 'file' not in request.files:
-            return jsonify({'error': 'No file uploaded'}), 400
+        data = request.json
+        print(f"Register request: {data}")
         
-        file = request.files['file']
+        if User.query.filter_by(email=data['email']).first():
+            return jsonify({'error': 'Email already registered'}), 400
         
-        if file.filename == '':
-            return jsonify({'error': 'No file selected'}), 400
+        user = User(
+            email=data['email'],
+            name=data['name'],
+            role=data['role']
+        )
+        user.set_password(data['password'])
         
-        if not allowed_file(file.filename):
-            return jsonify({'error': 'Invalid file type. Please upload PDF, TXT, or DOCX'}), 400
+        db.session.add(user)
+        db.session.commit()
         
-        # Save file
-        filename = secure_filename(file.filename)
-        file_path = os.path.join(app.config['UPLOAD_FOLDER'], filename)
-        file.save(file_path)
+        access_token = create_access_token(identity=str(user.id))
         
-        try:
-            print(f"\n{'='*60}")
-            print(f"📄 Processing: {filename}")
-            print(f"{'='*60}")
-            
-            # Extract text from document
-            paper_text = extract_text(file_path)
-            paper_text_sample = paper_text[:5000]
-            
-            # STAGE 1: Identify Research Field
-            print("\n🔬 STAGE 1: Analyzing research field...")
-            field_query = f"Analyze this research paper and identify its primary research field:\n\n{paper_text_sample}"
-            field_response = document_analyzer_agent.run(field_query)
-            research_field = field_response.content.strip()
-            print(f"✅ Field detected: {research_field}")
-            
-            # STAGE 2: Find Scientist Names (MUST SUCCEED)
-            print(f"\n👥 STAGE 2: Finding top scientists in {research_field}...")
-            names_query = f"Find the top 3 scientists who are experts in {research_field}"
-            names_response = scientist_finder_agent.run(names_query)
-            print(f"📝 Raw names response:\n{names_response.content}\n")
-            
-            scientist_names = extract_scientist_names(names_response.content)
-            
-            if not scientist_names:
-                print("⚠️  No names found, using fallback...")
-                # Fallback: Try to extract any capitalized names from response
-                fallback_names = re.findall(r'([A-Z][a-z]+\s+[A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)', names_response.content)
-                scientist_names = list(set(fallback_names))[:3]
-            
-            if not scientist_names:
-                print("❌ Fallback also failed, using generic names...")
-                scientist_names = ["Expert 1", "Expert 2", "Expert 3"]
-            
-            print(f"✅ Found {len(scientist_names)} scientists: {', '.join(scientist_names)}")
-            
-            # STAGE 3: Find Contact Information (CAN FAIL)
-            print(f"\n📧 STAGE 3: Searching for contact information...")
-            contacts = {}
-            
-            if len(scientist_names) > 0:
-                try:
-                    contact_query = "Find contact information for these scientists:\n" + "\n".join(scientist_names)
-                    contact_response = contact_finder_agent.run(contact_query)
-                    print(f"📝 Contact search response:\n{contact_response.content}\n")
-                    
-                    contacts = parse_contact_info(contact_response.content, scientist_names)
-                    
-                    found_count = sum(1 for c in contacts.values() if c.lower() != "not found")
-                    print(f"✅ Found contact info for {found_count}/{len(scientist_names)} scientists")
-                    
-                except Exception as e:
-                    print(f"⚠️  Contact search failed: {e}")
-                    # Set all to "Not found"
-                    for name in scientist_names:
-                        contacts[name] = "Not found"
-            
-            # STAGE 4: Build Final Results
-            print(f"\n🎯 STAGE 4: Building final results...")
-            scientists = []
-            
-            for i, name in enumerate(scientist_names, 1):
-                contact = contacts.get(name, "Not found")
-                has_contact = contact.lower() not in ["not found", ""]
-                
-                # Determine contact display message
-                if has_contact and '@' in contact:
-                    contact_display = contact
-                    contact_status = "found"
-                elif has_contact and ('http' in contact or 'www' in contact):
-                    contact_display = f"Homepage: {contact}"
-                    contact_status = "homepage"
-                else:
-                    contact_display = "Email not found via automated search. Please try: Google Scholar, university website, or ResearchGate."
-                    contact_status = "not_found"
-                
-                scientist_data = {
-                    'name': name,
-                    'field': research_field,
-                    'contact': contact_display,
-                    'contact_status': contact_status,
-                    'message': generate_message(name, research_field, has_contact)
-                }
-                
-                scientists.append(scientist_data)
-                print(f"  {i}. {name} - Contact: {contact_status}")
-            
-            # Clean up uploaded file
-            os.remove(file_path)
-            
-            print(f"\n✅ SUCCESS: Returning {len(scientists)} scientists")
-            print(f"{'='*60}\n")
-            
-            return jsonify({
-                'field': research_field,
-                'scientists': scientists,
-                'summary': {
-                    'total_scientists': len(scientists),
-                    'contacts_found': sum(1 for s in scientists if s['contact_status'] == 'found'),
-                    'homepages_found': sum(1 for s in scientists if s['contact_status'] == 'homepage')
-                }
-            })
-            
-        except Exception as e:
-            # Clean up file on error
-            if os.path.exists(file_path):
-                os.remove(file_path)
-            print(f"\n❌ ERROR: {str(e)}")
-            raise e
-            
+        print(f"User registered: {user.to_dict()}")
+        
+        return jsonify({
+            'message': 'Registration successful',
+            'access_token': access_token,
+            'user': user.to_dict()
+        }), 201
     except Exception as e:
+        print(f"Register error: {e}")
+        db.session.rollback()
         return jsonify({'error': str(e)}), 500
 
+@app.route('/api/auth/login', methods=['POST'])
+def login():
+    try:
+        data = request.json
+        print(f"Login request: {data.get('email')}")
+        
+        user = User.query.filter_by(email=data['email']).first()
+        
+        if not user or not user.check_password(data['password']):
+            return jsonify({'error': 'Invalid credentials'}), 401
+        
+        access_token = create_access_token(identity=str(user.id))
+        
+        print(f"User logged in: {user.to_dict()}")
+        print(f"Token created (first 50 chars): {access_token[:50]}...")
+        print(f"SECRET_KEY configured: {bool(app.config.get('SECRET_KEY'))}")
+        print(f"JWT_SECRET_KEY configured: {bool(app.config.get('JWT_SECRET_KEY'))}")
+        
+        return jsonify({
+            'access_token': access_token,
+            'user': user.to_dict()
+        }), 200
+    except Exception as e:
+        print(f"Login error: {e}")
+        import traceback
+        traceback.print_exc()
+        return jsonify({'error': str(e)}), 500
+
+@app.route('/api/auth/me', methods=['GET'])
+@jwt_required()
+def get_current_user():
+    try:
+        user_id = int(get_jwt_identity())
+        print(f"Auth check for user_id: {user_id}")
+        
+        user = User.query.get(user_id)
+        
+        if not user:
+            return jsonify({'error': 'User not found'}), 404
+        
+        print(f"User found: {user.to_dict()}")
+        return jsonify(user.to_dict()), 200
+    except Exception as e:
+        print(f"Auth error: {e}")
+        return jsonify({'error': str(e)}), 500
+
+# ==================== PAPER ROUTES ====================
+
+@app.route('/api/papers/upload', methods=['POST'])
+@jwt_required()
+def upload_paper():
+    user_id = int(get_jwt_identity())
+    
+    if 'file' not in request.files:
+        return jsonify({'error': 'No file uploaded'}), 400
+    
+    file = request.files['file']
+    title = request.form.get('title', 'Untitled')
+    
+    if file.filename == '' or not allowed_file(file.filename):
+        return jsonify({'error': 'Invalid file'}), 400
+    
+    filename = secure_filename(f"{datetime.utcnow().timestamp()}_{file.filename}")
+    file_path = os.path.join(app.config['UPLOAD_FOLDER'], filename)
+    file.save(file_path)
+    
+    try:
+        # Extract and analyze
+        paper_text = extract_text(file_path)
+        paper_text_sample = paper_text[:5000]
+        
+        # Get research field
+        if document_analyzer_agent:
+            field_response = document_analyzer_agent.run(
+                f"Analyze this research paper and identify its primary research field:\n\n{paper_text_sample}"
+            )
+            research_field = field_response.content.strip()
+        else:
+            research_field = "General Research"
+        
+        # Create paper record
+        paper = Paper(
+            student_id=user_id,
+            title=title,
+            pdf_path=file_path,
+            research_field=research_field,
+            status='Submitted'
+        )
+        db.session.add(paper)
+        db.session.commit()
+        
+        # Find experts
+        if scientist_finder_agent:
+            names_response = scientist_finder_agent.run(
+                f"Find the top 10 scientists who are experts in {research_field}"
+            )
+            scientist_names = extract_scientist_names(names_response.content, count=10)
+            
+            # Get contact info
+            if contact_finder_agent and scientist_names:
+                contact_query = "Find contact information for these scientists:\n" + "\n".join(scientist_names)
+                contact_response = contact_finder_agent.run(contact_query)
+                contacts = parse_contact_info(contact_response.content, scientist_names)
+                
+                # Save experts
+                for name in scientist_names:
+                    contact = contacts.get(name, "Not found")
+                    expert = Expert(
+                        name=name,
+                        email=contact if '@' in contact else '',
+                        field=research_field,
+                        contact_info=contact,
+                        paper_id=paper.id,
+                        is_manual=False
+                    )
+                    db.session.add(expert)
+        
+        db.session.commit()
+        
+        return jsonify({
+            'message': 'Paper uploaded successfully',
+            'paper': {
+                'id': paper.id,
+                'title': paper.title,
+                'research_field': research_field,
+                'status': paper.status
+            }
+        }), 201
+        
+    except Exception as e:
+        print(f"Upload error: {e}")
+        if os.path.exists(file_path):
+            os.remove(file_path)
+        db.session.rollback()
+        return jsonify({'error': str(e)}), 500
+
+@app.route('/api/papers/<int:paper_id>/experts', methods=['GET'])
+@jwt_required()
+def get_experts(paper_id):
+    paper = Paper.query.get_or_404(paper_id)
+    experts = Expert.query.filter_by(paper_id=paper_id).all()
+    
+    return jsonify({
+        'paper': {
+            'id': paper.id,
+            'title': paper.title,
+            'research_field': paper.research_field,
+            'status': paper.status
+        },
+        'experts': [{
+            'id': e.id,
+            'name': e.name,
+            'email': e.email,
+            'contact_info': e.contact_info,
+            'is_manual': e.is_manual
+        } for e in experts]
+    })
+
+@app.route('/api/papers/<int:paper_id>/experts/add', methods=['POST'])
+@jwt_required()
+def add_manual_expert(paper_id):
+    user_id = int(get_jwt_identity())
+    user = User.query.get(user_id)
+    
+    if user.role != 'committee':
+        return jsonify({'error': 'Unauthorized'}), 403   
+    
+    data = request.json
+    paper = Paper.query.get_or_404(paper_id)
+    
+    expert = Expert(
+        name=data['name'],
+        email=data['email'],
+        field=paper.research_field,
+        contact_info=data['email'],
+        paper_id=paper_id,
+        is_manual=True
+    )
+    
+    db.session.add(expert)
+    db.session.commit()
+    
+    return jsonify({
+        'message': 'Expert added successfully',
+        'expert': {
+            'id': expert.id,
+            'name': expert.name,
+            'email': expert.email
+        }
+    }), 201
+
+@app.route('/api/papers/<int:paper_id>/send-requests', methods=['POST'])
+@jwt_required()
+def send_review_requests(paper_id):
+    user_id = int(get_jwt_identity())
+    user = User.query.get(user_id)
+    
+    if user.role != 'committee':
+        return jsonify({'error': 'Unauthorized'}), 403
+    
+    data = request.json
+    expert_ids = data.get('expert_ids', [])
+    
+    if len(expert_ids) != 3:
+        return jsonify({'error': 'Please select exactly 3 experts'}), 400
+    
+    paper = Paper.query.get_or_404(paper_id)
+    experts = Expert.query.filter(Expert.id.in_(expert_ids)).all()
+    
+    if len(experts) != 3:
+        return jsonify({'error': 'Invalid expert selection'}), 400
+    
+    # Create review requests
+    for expert in experts:
+        if not expert.email or expert.email == "Not found":
+            continue
+        
+        review_request = ReviewRequest(
+            paper_id=paper_id,
+            expert_name=expert.name,
+            expert_email=expert.email,
+            status='Email Sent',
+            email_sent_count=1,
+            last_email_sent=datetime.utcnow()
+        )
+        db.session.add(review_request)
+    
+    paper.status = 'Under Review'
+    db.session.commit()
+    
+    return jsonify({
+        'message': f'Review requests created successfully',
+        'sent_count': len(experts)
+    })
+
+@app.route('/api/student/papers', methods=['GET'])
+@jwt_required()
+def get_student_papers():
+    user_id = int(get_jwt_identity())
+    user = User.query.get(user_id)
+    
+    if user.role != 'student':
+        return jsonify({'error': 'Unauthorized'}), 403
+    
+    papers = Paper.query.filter_by(student_id=user_id).all()
+    
+    return jsonify({
+        'papers': [{
+            'id': p.id,
+            'title': p.title,
+            'research_field': p.research_field,
+            'status': p.status,
+            'uploaded_at': p.uploaded_at.isoformat()
+        } for p in papers]
+    })
+
+@app.route('/api/committee/papers', methods=['GET'])
+@jwt_required()
+def get_committee_papers():
+    try:
+        user_id = int(get_jwt_identity())
+        print(f"Committee papers request from user_id: {user_id}")
+        
+        user = User.query.get(user_id)
+        
+        if not user:
+            return jsonify({'error': 'User not found'}), 404
+        
+        if user.role != 'committee':
+            return jsonify({'error': 'Unauthorized'}), 403
+        
+        papers = Paper.query.all()
+        
+        papers_data = []
+        for paper in papers:
+            review_requests = ReviewRequest.query.filter_by(paper_id=paper.id).all()
+            papers_data.append({
+                'id': paper.id,
+                'title': paper.title,
+                'research_field': paper.research_field,
+                'status': paper.status,
+                'uploaded_at': paper.uploaded_at.isoformat(),
+                'student': paper.student.name,
+                'review_requests': [{
+                    'expert_name': rr.expert_name,
+                    'expert_email': rr.expert_email,
+                    'status': rr.status,
+                    'email_sent_count': rr.email_sent_count
+                } for rr in review_requests]
+            })
+        
+        print(f"Returning {len(papers_data)} papers")
+        return jsonify({'papers': papers_data}), 200
+    except Exception as e:
+        print(f"Committee papers error: {e}")
+        import traceback
+        traceback.print_exc()
+        return jsonify({'error': str(e)}), 500
+
+# ==================== REVIEWER ROUTES ====================
+
+@app.route('/api/reviewer/respond/<int:request_id>', methods=['GET'])
+def get_review_request(request_id):
+    review_request = ReviewRequest.query.get_or_404(request_id)
+    
+    return jsonify({
+        'id': review_request.id,
+        'paper_title': review_request.paper.title,
+        'research_field': review_request.paper.research_field,
+        'expert_name': review_request.expert_name,
+        'status': review_request.status
+    })
+
+@app.route('/api/reviewer/respond/<int:request_id>', methods=['POST'])
+def submit_review_response(request_id):
+    data = request.json
+    review_request = ReviewRequest.query.get_or_404(request_id)
+    
+    if review_request.status in ['Accepted', 'Rejected']:
+        return jsonify({'error': 'Already responded'}), 400
+    
+    response = ReviewResponse(
+        review_request_id=request_id,
+        accepted=data['accepted'],
+        comments=data.get('comments', ''),
+        reviewer_name=data.get('reviewer_name', review_request.expert_name)
+    )
+    
+    review_request.status = 'Accepted' if data['accepted'] else 'Rejected'
+    review_request.response_received_at = datetime.utcnow()
+    
+    db.session.add(response)
+    
+    # Check if all reviewers have responded
+    paper = review_request.paper
+    all_requests = ReviewRequest.query.filter_by(paper_id=paper.id).all()
+    if all(r.status in ['Accepted', 'Rejected'] for r in all_requests):
+        paper.status = 'Reviews Complete'
+    
+    db.session.commit()
+    
+    return jsonify({
+        'message': 'Response submitted successfully',
+        'accepted': data['accepted']
+    })
+
+# ==================== HEALTH CHECK ====================
+
 @app.route('/api/health', methods=['GET'])
-def health_check():
-    return jsonify({'status': 'healthy'}), 200
+def health():
+    return jsonify({'status': 'healthy', 'timestamp': datetime.utcnow().isoformat()})
+
+@app.route('/api/test-jwt', methods=['GET'])
+def test_jwt():
+    """Test endpoint to verify JWT configuration"""
+    test_token = create_access_token(identity="999")
+    return jsonify({
+        'status': 'JWT working',
+        'secret_key_configured': bool(app.config.get('SECRET_KEY')),
+        'jwt_secret_key_configured': bool(app.config.get('JWT_SECRET_KEY')),
+        'test_token': test_token,
+        'keys_match': app.config.get('SECRET_KEY') == app.config.get('JWT_SECRET_KEY')
+    })
+
+@app.route('/api/test-protected', methods=['GET'])
+@jwt_required()
+def test_protected():
+    """Test protected endpoint"""
+    user_id = get_jwt_identity()
+    return jsonify({'message': 'JWT validation working!', 'user_id': user_id})
+
+# ==================== INITIALIZE DATABASE ====================
 
 if __name__ == '__main__':
-    print("🚀 Starting Research Paper Expert Finder API...")
-    print("📡 Server running on http://localhost:5000")
+    with app.app_context():
+        print("="*60)
+        print("Initializing database...")
+        db.create_all()
+        print("Database created/verified: phd_review.db")
+        
+        # Debug: Print environment variables
+        print("\nEnvironment Check:")
+        print(f"   SECRET_KEY: {'✓ Set' if os.getenv('SECRET_KEY') else '✗ Missing'}")
+        print(f"   GEMINI_API_KEY_0: {'✓ Set' if os.getenv('GEMINI_API_KEY_0') else '✗ Missing'}")
+        print(f"   GEMINI_API_KEY_1: {'✓ Set' if os.getenv('GEMINI_API_KEY_1') else '✗ Missing'}")
+        print(f"   MAIL_USERNAME: {os.getenv('MAIL_USERNAME', 'NOT SET')}")
+        print(f"   MAIL_PASSWORD: {'✓ Set' if os.getenv('MAIL_PASSWORD') else '✗ Missing'}")
+        
+        # Create default committee user if doesn't exist
+        existing_committee = User.query.filter_by(email='committee@university.edu').first()
+        if not existing_committee:
+            committee = User(
+                email='committee@university.edu',
+                name='PhD Committee',
+                role='committee'
+            )
+            committee.set_password('committee123')
+            db.session.add(committee)
+            db.session.commit()
+            print("\nCreated default committee user")
+            print("   Email: committee@university.edu")
+            print("   Password: committee123")
+        else:
+            print("\nCommittee user already exists")
+        
+        # Verify database
+        user_count = User.query.count()
+        print(f"Total users in database: {user_count}")
+    
     print("="*60)
+    print("PhD Review System Backend Starting...")
+    print("Server: http://localhost:5000")
+    print("JWT Auth: Enabled")
+    print("Email: " + ("Configured ✓" if app.config.get('MAIL_USERNAME') else "Not configured ✗"))
+    print("AI Agents: " + ("Ready ✓" if GEMINI_API_KEY_0 else "No API key ✗"))
+    print("="*60)
+    
     app.run(debug=True, port=5000)
