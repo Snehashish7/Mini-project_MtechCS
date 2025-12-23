@@ -220,7 +220,7 @@ def analyze_paper():
         
         try:
             print(f"\n{'='*60}")
-            print(f"📄 Processing: {filename}")
+            print(f" Processing: {filename}")
             print(f"{'='*60}")
             
             # Extract text from document
@@ -228,55 +228,55 @@ def analyze_paper():
             paper_text_sample = paper_text[:5000]
             
             # STAGE 1: Identify Research Field
-            print("\n🔬 STAGE 1: Analyzing research field...")
+            print("\n STAGE 1: Analyzing research field...")
             field_query = f"Analyze this research paper and identify its primary research field:\n\n{paper_text_sample}"
             field_response = document_analyzer_agent.run(field_query)
             research_field = field_response.content.strip()
-            print(f"✅ Field detected: {research_field}")
+            print(f" Field detected: {research_field}")
             
             # STAGE 2: Find Scientist Names (MUST SUCCEED)
             print(f"\n👥 STAGE 2: Finding top scientists in {research_field}...")
             names_query = f"Find the top 3 scientists who are experts in {research_field}"
             names_response = scientist_finder_agent.run(names_query)
-            print(f"📝 Raw names response:\n{names_response.content}\n")
+            print(f" Raw names response:\n{names_response.content}\n")
             
             scientist_names = extract_scientist_names(names_response.content)
             
             if not scientist_names:
-                print("⚠️  No names found, using fallback...")
+                print("  No names found, using fallback...")
                 # Fallback: Try to extract any capitalized names from response
                 fallback_names = re.findall(r'([A-Z][a-z]+\s+[A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)', names_response.content)
                 scientist_names = list(set(fallback_names))[:3]
             
             if not scientist_names:
-                print("❌ Fallback also failed, using generic names...")
+                print(" Fallback also failed, using generic names...")
                 scientist_names = ["Expert 1", "Expert 2", "Expert 3"]
             
-            print(f"✅ Found {len(scientist_names)} scientists: {', '.join(scientist_names)}")
+            print(f" Found {len(scientist_names)} scientists: {', '.join(scientist_names)}")
             
             # STAGE 3: Find Contact Information (CAN FAIL)
-            print(f"\n📧 STAGE 3: Searching for contact information...")
+            print(f"\n STAGE 3: Searching for contact information...")
             contacts = {}
             
             if len(scientist_names) > 0:
                 try:
                     contact_query = "Find contact information for these scientists:\n" + "\n".join(scientist_names)
                     contact_response = contact_finder_agent.run(contact_query)
-                    print(f"📝 Contact search response:\n{contact_response.content}\n")
+                    print(f" Contact search response:\n{contact_response.content}\n")
                     
                     contacts = parse_contact_info(contact_response.content, scientist_names)
                     
                     found_count = sum(1 for c in contacts.values() if c.lower() != "not found")
-                    print(f"✅ Found contact info for {found_count}/{len(scientist_names)} scientists")
+                    print(f" Found contact info for {found_count}/{len(scientist_names)} scientists")
                     
                 except Exception as e:
-                    print(f"⚠️  Contact search failed: {e}")
+                    print(f"  Contact search failed: {e}")
                     # Set all to "Not found"
                     for name in scientist_names:
                         contacts[name] = "Not found"
             
             # STAGE 4: Build Final Results
-            print(f"\n🎯 STAGE 4: Building final results...")
+            print(f"\n STAGE 4: Building final results...")
             scientists = []
             
             for i, name in enumerate(scientist_names, 1):
@@ -308,7 +308,7 @@ def analyze_paper():
             # Clean up uploaded file
             os.remove(file_path)
             
-            print(f"\n✅ SUCCESS: Returning {len(scientists)} scientists")
+            print(f"\nSUCCESS: Returning {len(scientists)} scientists")
             print(f"{'='*60}\n")
             
             return jsonify({
@@ -325,7 +325,7 @@ def analyze_paper():
             # Clean up file on error
             if os.path.exists(file_path):
                 os.remove(file_path)
-            print(f"\n❌ ERROR: {str(e)}")
+            print(f"\n ERROR: {str(e)}")
             raise e
             
     except Exception as e:
